@@ -1,208 +1,201 @@
-use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const APP_NAME: &str = "DiscordStereoHub";
-const APP_VERSION: &str = "1.2";
+use crate::backup::{permanent_backup_dir, record_last_patch};
+use crate::discord::{looks_like_discord_voice_dir, Target};
+use crate::download::{
+    download_bytes, download_github_folder_to_dir, extract_zip_to_dir, validate_payload,
+};
+use crate::fs_util::{clear_dir_contents, copy_dir_all, find_discord_voice_node_parent};
+use crate::logger::Logger;
+use crate::platform::{detect_platform, hub_data_dir, Platform};
+use crate::process::{relaunch_discord, stop_discord_processes};
 
-fn auth_token() -> String {
-    std::env::var("DISCORD_STEREO_GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
+const AUTO_DOWNLOAD: bool = true;
 
-fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .user_agent(format!("{}/{}", APP_NAME, APP_VERSION))
-        .build()
-        .map_err(|e| e.to_string())
-}
+const PATCHED_WINDOWS_API: &str =
+    "https://api.github.com/repos/Markox36/Discord_Rust_Stereo/contents/payload/windows";
 
-fn add_auth(
-    req: reqwest::blocking::RequestBuilder,
-) -> reqwest::blocking::RequestBuilder {
-    let tok = auth_token();
-    if tok.is_empty() {
-        return req;
-    }
-    if tok.starts_with("github_pat_") {
-        req.header("Authorization", format!("Bearer {}", tok))
+const PATCHED_LINUX_API: &str =
+    "https://api.github.com/repos/Markox36/Discord_Rust_Stereo/contents/payload/linux";
+
+const PATCHED_MACOS_URL: &str =
+    "https://example.invalid/Updates/Nodes/Patched/macOS/latest.zip";
+
+fn find_local_payload(pf: crate::platform::Platform, staging: &Path, log: &Logger) -> Option<PathBuf> {
+    let subfolder = if pf == crate::platform::Platform::Windows {
+        "discord_voice_patched_windows"
     } else {
-        req.header("Authorization", format!("token {}", tok))
-    }
-}
+        "discord_voice_patched_linux"
+    };
 
-/// Rewrites raw.githubusercontent.com URLs to media.githubusercontent.com/media
-/// so Git LFS-tracked files resolve to the real binary instead of the
-/// small LFS pointer text file. raw.githubusercontent.com does NOT serve LFS
-/// content and returns the pointer instead.
-fn rewrite_lfs_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
-        format!("https://media.githubusercontent.com/media/{}", rest)
-    } else {
-        url.to_string()
-    }
-}
+    let mut candidates: Vec<PathBuf> = Vec::new();
 
-pub fn download_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let client = build_client(timeout_secs)?;
-    let req = add_auth(
-        client
-            .get(url)
-            .header("Cache-Control", "no-cache")
-            .header("Pragma", "no-cache"),
-    );
-    let resp = req.send().map_err(|e| format!("HTTP error: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    resp.bytes()
-        .map(|b| b.to_vec())
-        .map_err(|e| e.to_string())
-}
+    // staging dir (manual placement)
+    candidates.push(staging.to_path_buf());
 
-/// Detects if the downloaded bytes are actually a Git LFS pointer file
-/// rather than the real binary. LFS pointers start with the literal
-/// "version https://git-lfs.github.com/spec/v1" line.
-fn is_lfs_pointer(data: &[u8]) -> bool {
-    let head = &data[..data.len().min(256)];
-    head.starts_with(b"version https://git-lfs.github.com/spec/")
-}
-
-pub fn validate_payload(name: &str, data: &[u8]) -> Result<(), String> {
-    if data.is_empty() {
-        return Err(format!("{}: empty download", name));
+    // XDG download dir + common English/Spanish names (system may be localized)
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut dl_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dl) = dirs::download_dir() {
+        dl_dirs.push(dl);
     }
-    let head = data
-        .iter()
-        .position(|&b| !b.is_ascii_whitespace())
-        .map(|i| &data[i..])
-        .unwrap_or(data);
-    let head_low = head[..head.len().min(256)].to_ascii_lowercase();
-    if head.starts_with(b"<!DOCTYPE")
-        || head.starts_with(b"<html")
-        || head_low.windows(7).any(|w| w == b"<title>")
-    {
-        return Err(format!(
-            "{}: download looks like HTML (rate limit / error page)",
-            name
-        ));
-    }
-    if is_lfs_pointer(data) {
-        return Err(format!(
-            "{}: got a Git LFS pointer instead of the real file. \
-             The URL must go through media.githubusercontent.com/media/... \
-             (raw.githubusercontent.com does NOT serve LFS content).",
-            name
-        ));
-    }
-    let low_name = name.to_lowercase();
-    let binary_exts = [".node", ".dll", ".exe", ".tflite", ".so", ".dylib"];
-    if binary_exts.iter().any(|ext| low_name.ends_with(ext)) && data.len() < 1024 {
-        return Err(format!(
-            "{}: binary download too small ({} bytes)",
-            name,
-            data.len()
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-pub struct GithubEntry {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub name: String,
-    pub download_url: Option<String>,
-}
-
-pub fn download_github_listing(api_url: &str) -> Result<Vec<GithubEntry>, String> {
-    let client = build_client(60)?;
-    let req = add_auth(
-        client
-            .get(api_url)
-            .header("Accept", "application/vnd.github.v3+json")
-            .header("Cache-Control", "no-cache"),
-    );
-    let resp = req.send().map_err(|e| format!("HTTP error: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API HTTP {}", resp.status().as_u16()));
-    }
-    resp.json::<Vec<GithubEntry>>()
-        .map_err(|e| format!("JSON parse error: {}", e))
-}
-
-pub fn download_github_folder_to_dir(
-    api_url: &str,
-    dest: &Path,
-    log: &crate::logger::Logger,
-) -> Result<(), String> {
-    let listing = download_github_listing(api_url)?;
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-
-    let mut ok: u32 = 0;
-    let mut fail: u32 = 0;
-
-    for entry in &listing {
-        if entry.kind != "file" {
-            continue;
+    for name in &["Downloads", "Descargas", "Téléchargements", "Pobieranie"] {
+        let p = home.join(name);
+        if p.is_dir() && !dl_dirs.contains(&p) {
+            dl_dirs.push(p);
         }
-        let name = entry.name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let Some(dl_url) = &entry.download_url else {
-            continue;
-        };
-        let dl_url = dl_url.trim();
-        if dl_url.is_empty() {
-            continue;
-        }
+    }
+    for dl in &dl_dirs {
+        candidates.push(dl.join(subfolder));
+        candidates.push(dl.clone());
+    }
 
-        // Rewrite raw.githubusercontent.com -> media.githubusercontent.com/media
-        // so LFS-tracked files (.node, .so, .tflite per .gitattributes) come
-        // back as real binaries instead of LFS pointer text files.
-        let effective_url = rewrite_lfs_url(dl_url);
+    // next to the running executable
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(subfolder));
+            candidates.push(dir.to_path_buf());
+        }
+    }
 
-        log.info(&format!("Downloading: {}", name));
-        match download_bytes(&effective_url, 120).and_then(|data| {
-            validate_payload(name, &data)?;
-            std::fs::write(dest.join(name), &data).map_err(|e| e.to_string())?;
-            Ok(())
-        }) {
-            Ok(()) => ok += 1,
-            Err(e) => {
-                fail += 1;
-                log.warn(&format!("Failed: {} ({})", name, e));
+    for cand in &candidates {
+        if let Some(vd) = find_voice_dir_in_payload(cand) {
+            log.info(&format!("Found local patched payload at: {}", cand.display()));
+            return Some(vd);
+        }
+    }
+    None
+}
+
+fn find_voice_dir_in_payload(payload_root: &Path) -> Option<PathBuf> {
+    if looks_like_discord_voice_dir(payload_root) {
+        return Some(payload_root.to_path_buf());
+    }
+    let sub = payload_root.join("discord_voice");
+    if looks_like_discord_voice_dir(&sub) {
+        return Some(sub);
+    }
+    find_discord_voice_node_parent(payload_root, 6)
+}
+
+pub fn ensure_unpatched_backup(target: &Target, log: &Logger) -> Result<PathBuf, String> {
+    let bd = permanent_backup_dir(target);
+    if bd.is_dir() && looks_like_discord_voice_dir(&bd) {
+        log.info(&format!(
+            "Permanent UNPATCHED backup already exists: {}",
+            bd.display()
+        ));
+        return Ok(bd);
+    }
+    log.info("Creating permanent UNPATCHED backup (first time)...");
+    if bd.exists() {
+        std::fs::remove_dir_all(&bd).map_err(|e| e.to_string())?;
+    }
+    if let Some(parent) = bd.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    copy_dir_all(&target.voice_dir, &bd)?;
+    log.ok(&format!("Saved permanent UNPATCHED backup: {}", bd.display()));
+    Ok(bd)
+}
+
+pub fn patch(target: &Target, log: &Logger) -> Result<(), String> {
+    ensure_unpatched_backup(target, log)?;
+    stop_discord_processes(log, Some(target));
+
+    let pf = detect_platform();
+    let staging = hub_data_dir().join("staging").join("patched_payload");
+
+    let payload_voice: Option<PathBuf> = match pf {
+        Platform::Windows | Platform::Linux => {
+            if !AUTO_DOWNLOAD {
+                let found = find_local_payload(pf, &staging, log);
+                if found.is_none() {
+                    let downloads = dirs::download_dir()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "~/Downloads".to_string());
+                    return Err(format!(
+                        "Auto-download is disabled. No local payload found.\n\
+                         Place the patched discord_voice module in one of:\n  \
+                         {}/discord_voice_patched_linux/\n  \
+                         {}\n\
+                         then run Patch again.",
+                        downloads,
+                        staging.display()
+                    ));
+                }
+                found
+            } else {
+                let api = match pf {
+                    Platform::Windows => PATCHED_WINDOWS_API,
+                    _ => PATCHED_LINUX_API,
+                };
+                let label = if pf == Platform::Windows { "Windows" } else { "Linux" };
+                log.info(&format!("Fetching latest patched module ({})...", label));
+                download_github_folder_to_dir(api, &staging, log)?;
+                find_voice_dir_in_payload(&staging)
             }
         }
+        Platform::MacOS => {
+            if !AUTO_DOWNLOAD || PATCHED_MACOS_URL.contains("example.invalid") {
+                return Err(
+                    "Auto-download is disabled or URL is a placeholder for macOS.\n\
+                     Configure PATCHED_MACOS_URL and set AUTO_DOWNLOAD = true in src/patch.rs."
+                        .to_string(),
+                );
+            }
+            log.info(&format!(
+                "Downloading patched voice module: {}",
+                PATCHED_MACOS_URL
+            ));
+            let zip_bytes = download_bytes(PATCHED_MACOS_URL, 120)?;
+            validate_payload("patched payload", &zip_bytes)?;
+            log.ok(&format!("Downloaded {} bytes", zip_bytes.len()));
+            extract_zip_to_dir(&zip_bytes, &staging)?;
+            find_voice_dir_in_payload(&staging)
+        }
+        _ => return Err("Unsupported platform for patch.".to_string()),
+    };
+
+    let payload_voice = payload_voice.ok_or_else(|| {
+        "Downloaded payload does not contain a valid discord_voice module \
+         (discord_voice.node missing)."
+            .to_string()
+    })?;
+    if !looks_like_discord_voice_dir(&payload_voice) {
+        return Err("Payload voice dir does not contain discord_voice.node.".to_string());
     }
 
-    if ok == 0 {
-        return Err(
-            "No files downloaded from GitHub folder (empty listing or rate-limited).".to_string(),
-        );
-    }
-    if fail > 0 {
-        log.warn(&format!("Downloaded {} file(s), {} failed.", ok, fail));
-    } else {
-        log.ok(&format!("Downloaded {} file(s).", ok));
-    }
+    log.info(&format!(
+        "Installing patched module to: {}",
+        target.voice_dir.display()
+    ));
+    clear_dir_contents(&target.voice_dir)?;
+    copy_dir_all(&payload_voice, &target.voice_dir)?;
+    log.ok("Patch applied.");
+
+    let _ = record_last_patch(&target.discord_root);
+    relaunch_discord(target, log);
     Ok(())
 }
 
-pub fn extract_zip_to_dir(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| e.to_string())?;
+pub fn revert(target: &Target, log: &Logger) -> Result<(), String> {
+    let bd = permanent_backup_dir(target);
+    if !looks_like_discord_voice_dir(&bd) {
+        return Err(format!(
+            "No permanent UNPATCHED backup found at: {}\n\
+             Run Patch once first to create the baseline.",
+            bd.display()
+        ));
     }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let cursor = std::io::Cursor::new(zip_bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
-    archive.extract(dest).map_err(|e| e.to_string())?;
+    stop_discord_processes(log, Some(target));
+    log.info(&format!(
+        "Restoring UNPATCHED backup to: {}",
+        target.voice_dir.display()
+    ));
+    clear_dir_contents(&target.voice_dir)?;
+    copy_dir_all(&bd, &target.voice_dir)?;
+    log.ok("Revert complete.");
+    relaunch_discord(target, log);
     Ok(())
 }
