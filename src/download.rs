@@ -309,7 +309,15 @@ fn walk_github_folder(
                         raw
                     };
                     validate_payload(name, &data)?;
-                    std::fs::write(dest.join(name), &data).map_err(|e| e.to_string())?;
+                    let path = dest.join(name);
+                    std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+                    // GitHub API gives no file mode; gpu_encoder_helper must be executable.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                            .map_err(|e| e.to_string())?;
+                    }
                     Ok(())
                 })();
 

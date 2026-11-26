@@ -141,6 +141,9 @@ pub fn relaunch_discord(target: &Target, log: &Logger) {
             for cmd in cmds {
                 if Command::new(cmd[0])
                     .args(&cmd[1..])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .spawn()
                     .is_ok()
                 {
