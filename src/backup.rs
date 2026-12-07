@@ -15,7 +15,8 @@ fn backup_key(discord_root: &Path) -> String {
 }
 
 pub fn permanent_backup_dir(target: &Target) -> PathBuf {
-    let key = backup_key(&target.discord_root);
+    // Keyed by voice_dir (includes app-<version>) so a Discord update never reuses a stale backup.
+    let key = backup_key(&target.voice_dir);
     hub_data_dir().join("backups").join(key).join("UNPATCHED")
 }
 
